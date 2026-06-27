@@ -5,14 +5,17 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { PrismaClient } from '@prisma/client';
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PrismaService.name);
 
-  constructor() {
+  constructor(config: ConfigService) {
     super({
+      // URL is assembled from the discrete DB_* env vars (see configuration.ts).
+      datasourceUrl: config.get<string>('databaseUrl'),
       log: [
         { level: 'warn', emit: 'event' },
         { level: 'error', emit: 'event' },

@@ -1,46 +1,65 @@
-# Architecture & Design Decisions
+# Arsitektur & Keputusan Desain
 
-This document explains the key technical decisions behind the Disbursement API and
-answers the three design questions posed in the coding test.
-
----
-
-## 1. Idempotency — "How do you guarantee a retried `POST /disbursements` never creates a duplicate?"
-
-**Approach: a database-backed idempotency key, scoped per user, with response replay.**
-
-Mutating endpoints (`POST /disbursements`, `POST /disbursements/batch`) accept an
-`Idempotency-Key` header (UUID v4). The flow, implemented in
-[idempotency.interceptor.ts](src/modules/idempotency/idempotency.interceptor.ts), is:
-
-1. **Claim the key.** We `INSERT` a row into `idempotency_keys` with a unique
-   `(user_id, key)` constraint *before* running the handler. If two identical
-   requests race, exactly one `INSERT` succeeds; the other gets a `P2002` unique
-   violation. This makes first-write races safe **at the database level** rather
-   than relying on application-level locking.
-2. **Run once, store the result.** The winning request executes the handler, then
-   persists the HTTP status and response body on the same row (`completed_at` set).
-3. **Replay on retry.** A repeat with the same key returns the stored response with
-   `X-Idempotent-Replayed: true` — the handler never runs again, so no second
-   disbursement is created.
-4. **Guardrails.** Same key + *different* payload (compared via a SHA-256 hash of
-   method/path/body) → `422`. Same key while the first request is still
-   in-flight → `409`. If the handler throws, the key is released so the client can
-   safely retry.
-
-Keys carry a 24-hour TTL (`expires_at`) for later cleanup. We chose Postgres over
-Redis here because the guarantee must be **durable and transactional** alongside the
-disbursement write — an idempotency record that survives a Redis flush is worth more
-than one that is merely fast.
+Dokumen ini menjelaskan alasan di balik keputusan teknis utama pada Disbursement API.
+Fokusnya bukan pada "apa yang dibangun", melainkan "kenapa dibangun seperti ini" —
+trade-off yang saya pertimbangkan, dan apa yang terjadi di kondisi ekstrem seperti
+retry, request bersamaan, dan kegagalan dependency. Tiga pertanyaan inti dari coding
+test dijawab lebih dulu, disusul keputusan-keputusan pendukung.
 
 ---
 
-## 2. Concurrency & Locking — "Two admins approve the same disbursement at the same time. What happens?"
+## 1. Idempotency — memastikan `POST /disbursements` yang diulang tidak menghasilkan duplikat
 
-**Approach: optimistic concurrency via a conditional `UPDATE` and a `version` column.**
+**Inti keputusan: idempotency key yang disimpan di database, dilingkupi per pengguna, dengan replay respons.**
 
-Every disbursement carries a `version` integer and a `status`. Approval does **not**
-read-then-write; instead it issues a single conditional statement (see
+Skenario yang ingin saya cegah sederhana tapi berbahaya: klien mengirim request,
+koneksi timeout sebelum responsnya sampai, lalu klien retry request yang sama persis.
+Tanpa perlindungan, dua disbursement terbuat dan uang keluar dua kali. Karena itu
+endpoint yang melakukan mutasi (`POST /disbursements` dan `POST /disbursements/batch`)
+menerima header `Idempotency-Key` berupa UUID v4.
+
+Mekanismenya saya implementasikan sebagai interceptor
+([idempotency.interceptor.ts](src/modules/idempotency/idempotency.interceptor.ts))
+dengan alur berikut:
+
+1. **Klaim key dulu, sebelum handler jalan.** Saya `INSERT` satu baris ke
+   `idempotency_keys` yang punya constraint unik `(user_id, key)`. Kalau dua request
+   identik datang nyaris bersamaan, hanya satu `INSERT` yang lolos; yang lain langsung
+   kena pelanggaran unik (`P2002`). Keputusan penting di sini: race penulisan pertama
+   diselesaikan **oleh database**, bukan oleh lock di aplikasi yang rapuh dan sulit
+   benar di lingkungan multi-instance.
+2. **Eksekusi sekali, simpan hasilnya.** Request pemenang menjalankan handler, lalu
+   menulis status HTTP dan body respons ke baris yang sama (`completed_at` diisi).
+3. **Replay saat diulang.** Request berikutnya dengan key yang sama mengembalikan
+   respons tersimpan apa adanya, ditambah header `X-Idempotent-Replayed: true`. Handler
+   tidak pernah dijalankan lagi — itulah yang menjamin tidak ada disbursement kedua.
+4. **Pengaman terhadap penyalahgunaan key.** Key sama tapi payload berbeda (saya
+   bandingkan lewat hash SHA-256 dari method, path, dan body) → `422`, supaya satu key
+   tidak dipakai untuk dua maksud berbeda. Key sama sementara request pertama masih
+   berjalan → `409`. Dan jika handler gagal, key dilepas kembali agar klien tetap aman
+   me-retry.
+
+Setiap key punya TTL 24 jam (`expires_at`) sesuai ketentuan, untuk dibersihkan
+belakangan. Saya sengaja memilih Postgres, bukan Redis, untuk menyimpan state ini.
+Alasannya: jaminan idempotency di sini harus **durable dan satu nafas dengan transaksi
+disbursement**. Catatan idempotency yang ikut commit bersama data dan selamat dari
+restart jauh lebih berharga daripada yang sekadar cepat tapi bisa hilang saat Redis
+di-flush.
+
+---
+
+## 2. Concurrency & Locking — dua admin menekan "Approve" pada disbursement yang sama
+
+**Inti keputusan: optimistic locking lewat kolom `version` dan satu `UPDATE` bersyarat.**
+
+Bayangkan dua admin membuka disbursement yang sama dan menekan "Approve" pada detik yang
+sama. Yang berbahaya bukan sekadar dua update, tapi dua kali enqueue ke bank — artinya
+transfer dobel. Jadi titik kritisnya adalah memastikan **hanya satu** approval yang
+benar-benar berlaku.
+
+Saya tidak memakai pola baca-lalu-tulis (read, cek status di aplikasi, lalu update),
+karena di antara "baca" dan "tulis" ada celah waktu tempat request lain bisa menyelip.
+Sebagai gantinya, approval dilakukan dengan satu pernyataan bersyarat tunggal (lihat
 [disbursements.service.ts](src/modules/disbursements/disbursements.service.ts)):
 
 ```sql
@@ -49,76 +68,94 @@ UPDATE disbursements
  WHERE id = $1 AND status = 'PENDING' AND version = $expectedVersion;
 ```
 
-Prisma's `updateMany` returns the affected row count:
+`updateMany` Prisma mengembalikan jumlah baris yang terpengaruh, dan dari situlah saya
+tahu siapa yang menang:
 
-- **Exactly one** admin's update matches `status = 'PENDING'` and the expected
-  `version`; it wins, and `version` increments.
-- The **second** admin's update affects **0 rows** (status is no longer `PENDING`
-  / version changed). We detect the `count === 0` and return a `409 Conflict`
-  instead of silently double-approving.
+- **Satu** admin cocok dengan `status = 'PENDING'` dan `version` yang diharapkan —
+  update-nya berlaku dan `version` naik satu.
+- Admin **kedua** mengenai **0 baris**, karena status atau version sudah berubah duluan.
+  Saat `count === 0`, saya kembalikan `409 Conflict` dengan pesan jelas, bukan diam-diam
+  menyetujui ulang.
 
-This enforces the same state machine defined in pure form in
+Aturan transisi statusnya sendiri saya pisahkan sebagai fungsi murni di
 [status-transition.ts](src/modules/disbursements/domain/status-transition.ts)
-(`PENDING → APPROVED | REJECTED`, etc.), but at the storage layer where it actually
-matters under concurrency.
+(`PENDING → APPROVED | REJECTED`, dan seterusnya) supaya mudah diuji, tapi penegakan
+akhirnya tetap di level database — karena di situlah konkurensi sungguh terjadi.
 
-**Why optimistic over pessimistic (`SELECT ... FOR UPDATE`)?** Approvals are
-low-contention and short. Optimistic locking avoids holding row locks across the
-request, scales better, and degrades gracefully to a clear `409` for the loser. The
-trade-off — wasted work on conflict — is negligible here because the conflicting
-transaction does almost no work before the conditional `UPDATE` fails. The audit log
-and the queue enqueue both happen **inside / after** the same transaction so a losing
-approval produces no side effects.
-
----
-
-## 3. Asynchronous Processing — "Bank transfers are slow (3–8s) and can fail. How do you keep the API responsive and reliable?"
-
-**Approach: enqueue the transfer; process it on a background worker with retries and exponential backoff.**
-
-Approving a disbursement only flips its status and **enqueues a job** — the HTTP
-response returns immediately (no 3–8s wait). The transfer itself runs on a worker:
-
-- **Queue behind a port/adapter.** The service depends on a `DisbursementQueue`
-  interface ([disbursement-queue.interface.ts](src/modules/worker/queue/disbursement-queue.interface.ts)).
-  The default driver is **BullMQ on Redis**
-  ([bullmq-queue.adapter.ts](src/modules/worker/queue/bullmq-queue.adapter.ts)) for
-  durability and horizontal scaling; an
-  [in-memory adapter](src/modules/worker/queue/in-memory-queue.adapter.ts) with
-  identical retry semantics is available for single-instance dev (`QUEUE_DRIVER`).
-- **Retry with exponential backoff.** A transient bank failure is retried up to
-  `WORKER_MAX_RETRIES` times with backoff `base · 2^(n-1)` → 1s, 2s, 4s. BullMQ
-  provides this natively; the in-memory adapter reproduces it.
-- **Terminal handling.** On success the row moves `PROCESSING → SUCCESS`. After
-  retries are exhausted it moves `PROCESSING → FAILED` with a `failure_reason`. Each
-  state change is a **conditional `updateMany`** (same optimistic guard as above), so
-  a worker can never resurrect an already-final disbursement, and concurrent workers
-  cannot double-process. Every transition is written to the audit log with
-  `actor = 'system'`.
-- **Observability.** `GET /health` reports queue depth and DB latency, and every
-  request/job carries a `request_id` through structured JSON logs.
+**Kenapa optimistic, bukan pessimistic (`SELECT ... FOR UPDATE`)?** Approval itu jarang
+benar-benar bertabrakan dan prosesnya singkat. Optimistic locking tidak perlu menahan
+row lock sepanjang request, jadi lebih hemat dan lebih skalabel saat trafik tinggi, dan
+pihak yang kalah mendapat `409` yang jelas — bukan menunggu lock. Trade-off-nya adalah
+"pekerjaan terbuang" saat terjadi konflik, tapi di sini nyaris nol karena transaksi yang
+kalah hampir tidak melakukan apa-apa sebelum `UPDATE` bersyaratnya gagal. Penulisan audit
+log dan enqueue ke antrian sengaja saya letakkan **di dalam/menyusul** transaksi yang
+sama, sehingga approval yang kalah tidak meninggalkan efek samping apa pun.
 
 ---
 
-## Supporting decisions
+## 3. Pemrosesan Asinkron — transfer bank lambat (3–8 detik) dan bisa gagal
 
-### Refresh-token storage
-Refresh tokens are stored in Postgres as **SHA-256 hashes** (never plaintext) with an
-`expires_at` and `revoked_at`, and are **rotated** on every refresh (the old token is
-revoked, a new one issued). This allows server-side revocation/logout and limits the
-blast radius of a leaked token — properties a stateless JWT alone cannot provide.
-Access tokens stay short-lived (15m) and stateless for cheap verification.
+**Inti keputusan: approval cukup mengantrekan job; transfer dikerjakan worker latar belakang dengan retry dan exponential backoff.**
 
-### Money as `BigInt`
-Amounts and fees are stored as `BIGINT` (integer minor units) and handled as
-JavaScript `BigInt` to avoid floating-point rounding errors. The admin fee
-(flat 0.5%) is a pure, unit-tested function with half-up integer rounding
-([fee-calculator.ts](src/modules/disbursements/domain/fee-calculator.ts)). A global
-`BigInt.toJSON` shim serializes them as JSON numbers.
+Kalau endpoint approval menunggu transfer bank selesai, satu request bisa menggantung
+3–8 detik (bahkan lebih lama saat bank lambat atau perlu beberapa kali retry). Itu
+menahan thread, memperburuk latensi, dan membuat klien rentan timeout — yang ironisnya
+memicu retry dan memperparah keadaan. Karena itu approval dirancang **fire-and-forget**:
+ia hanya mengubah status dan **mengantrekan job**, lalu respons HTTP langsung kembali.
+Transfer sesungguhnya berjalan terpisah di worker.
 
-### Layered structure
-Controllers handle HTTP, services own business logic and transactions, pure domain
-modules (`fee-calculator`, `status-transition`) hold the testable rules, and a Prisma
-data layer handles persistence. Cross-cutting concerns (auth, rate limiting,
-idempotency, logging, audit, error envelope) are guards/interceptors/filters so the
-business code stays clean.
+Beberapa keputusan penting pada bagian ini:
+
+- **Antrian disembunyikan di balik port/adapter.** Service hanya bergantung pada
+  interface `DisbursementQueue`
+  ([disbursement-queue.interface.ts](src/modules/worker/queue/disbursement-queue.interface.ts)),
+  bukan pada teknologi antriannya. Driver default adalah **BullMQ di atas Redis**
+  ([bullmq-queue.adapter.ts](src/modules/worker/queue/bullmq-queue.adapter.ts)) demi
+  durabilitas dan kemampuan menjalankan banyak worker sekaligus. Untuk pengembangan
+  satu-instance tersedia [adapter in-memory](src/modules/worker/queue/in-memory-queue.adapter.ts)
+  dengan semantik retry yang identik, dipilih lewat `QUEUE_DRIVER`. Inilah yang membuat
+  arsitektur bisa di-swap ke message broker lain tanpa menyentuh logika bisnis.
+- **Retry dengan exponential backoff.** Kegagalan bank yang transien di-retry hingga
+  `WORKER_MAX_RETRIES` kali dengan jeda `base · 2^(n-1)` → 1s, 2s, 4s. BullMQ
+  menyediakan ini secara native; adapter in-memory mereproduksi pola yang sama supaya
+  perilaku konsisten di kedua driver.
+- **Penanganan akhir yang aman.** Saat sukses, baris berpindah `PROCESSING → SUCCESS`;
+  saat semua retry habis, berpindah `PROCESSING → FAILED` lengkap dengan `failure_reason`.
+  Setiap transisi tetap memakai **`updateMany` bersyarat** (pengaman optimistic yang sama
+  seperti di bagian 2), jadi worker tidak mungkin menghidupkan kembali disbursement yang
+  sudah final, dan dua worker tidak mungkin memproses job yang sama secara dobel. Semua
+  transisi dicatat ke audit log dengan `actor = 'system'`.
+- **Bisa diamati.** `GET /health` melaporkan kedalaman antrian dan latensi database, dan
+  setiap request maupun job membawa `request_id` yang sama di seluruh log JSON
+  terstruktur sehingga satu transaksi bisa ditelusuri ujung ke ujung.
+
+---
+
+## Keputusan pendukung
+
+### Penyimpanan refresh token
+Refresh token saya simpan di Postgres sebagai **hash SHA-256**, tidak pernah dalam bentuk
+plaintext, beserta `expires_at` dan `revoked_at`. Setiap kali di-refresh, token lama
+dicabut dan token baru diterbitkan (**rotasi**). Pilihan ini memungkinkan pencabutan dan
+logout dari sisi server, sekaligus membatasi dampak bila satu token bocor — sesuatu yang
+tidak bisa diberikan oleh JWT stateless murni. Sebaliknya, access token sengaja dibuat
+berumur pendek (15 menit) dan tetap stateless agar verifikasinya murah dan tidak perlu
+menyentuh database di setiap request. Singkatnya: token yang sering dipakai dibuat cepat,
+token yang jarang dipakai tapi berisiko tinggi dibuat bisa dicabut.
+
+### Uang sebagai `BigInt`
+Nominal dan biaya disimpan sebagai `BIGINT` (satuan minor, bilangan bulat) dan diolah
+sebagai `BigInt` JavaScript untuk menghindari galat pembulatan floating-point yang fatal
+untuk urusan uang. Biaya admin (flat 0,5%) saya tulis sebagai fungsi murni dengan
+pembulatan integer half-up dan diuji unit
+([fee-calculator.ts](src/modules/disbursements/domain/fee-calculator.ts)). Karena JSON
+tidak mengenal `BigInt`, ada satu shim global `BigInt.toJSON` yang men-serialisasinya
+sebagai angka biasa di respons.
+
+### Struktur berlapis
+Tanggung jawab dipisah dengan tegas: controller mengurus HTTP, service memegang logika
+bisnis dan batas transaksi, modul domain murni (`fee-calculator`, `status-transition`)
+menampung aturan yang mudah diuji tanpa I/O, dan lapisan Prisma menangani persistensi.
+Hal-hal lintas-potong (autentikasi, rate limiting, idempotency, logging, audit, dan
+envelope error) saya tempatkan sebagai guard/interceptor/filter, supaya kode bisnis tetap
+ramping dan tidak tercampur urusan infrastruktur.

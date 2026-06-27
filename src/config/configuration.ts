@@ -1,3 +1,5 @@
+import { buildDatabaseUrl } from './database-url';
+
 export interface AppConfig {
   nodeEnv: string;
   port: number;
@@ -50,7 +52,7 @@ export default (): Configuration => ({
     version: process.env.APP_VERSION ?? '1.0.0',
     logLevel: process.env.LOG_LEVEL ?? 'info',
   },
-  databaseUrl: process.env.DATABASE_URL ?? '',
+  databaseUrl: buildDatabaseUrl(),
   jwt: {
     accessSecret: process.env.JWT_ACCESS_SECRET ?? 'change-me-access-secret',
     refreshSecret: process.env.JWT_REFRESH_SECRET ?? 'change-me-refresh-secret',

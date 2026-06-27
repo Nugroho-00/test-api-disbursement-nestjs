@@ -1,5 +1,7 @@
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsArray } from 'class-validator';
+import { ApiProperty } from '@nestjs/swagger';
+import { CreateDisbursementDto } from './create-disbursement.dto';
 
 /**
  * Batch validation is intentionally shallow here: the outer envelope (array,
@@ -14,6 +16,10 @@ import { ArrayMaxSize, ArrayMinSize, IsArray } from 'class-validator';
  * payload intact for the per-item validation done in the service.
  */
 export class BatchDisbursementDto {
+  @ApiProperty({
+    type: [CreateDisbursementDto],
+    description: '1-50 disbursement items. Invalid items are rejected individually (partial success).',
+  })
   @IsArray()
   @ArrayMinSize(1, { message: 'disbursements must contain at least 1 item' })
   @ArrayMaxSize(50, { message: 'disbursements cannot exceed 50 items per request' })

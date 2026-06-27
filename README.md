@@ -59,12 +59,13 @@ cp .env.example .env   # adjust secrets/connection strings as needed
 ```bash
 docker compose up -d postgres redis
 ```
-> If you already run a local Postgres on port `5432` (or Redis on `6379`), set
-> `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` in `.env` to free ports (e.g. `5433`)
-> before starting the stack, and update `DATABASE_URL` to match.
+> The stack binds Postgres to host port `5433` and Redis to `6380` (set via
+> `POSTGRES_HOST_PORT` / `REDIS_HOST_PORT` in `.env`) to avoid clashing with any
+> default `5432` / `6379` instances. Adjust those and the matching `DB_PORT` /
+> `REDIS_PORT` if you need different host ports.
 
 **Option B — local services:** ensure PostgreSQL and Redis are running and that
-`DATABASE_URL` / `REDIS_*` in `.env` point at them. To run fully without Redis, set
+the `DB_*` / `REDIS_*` settings in `.env` point at them. To run fully without Redis, set
 `QUEUE_DRIVER=memory` (single-instance only; rate limiting still needs Redis).
 
 ### 3. Migrate & seed
@@ -96,8 +97,14 @@ See [.env.example](.env.example). Key settings:
 | Variable                        | Default | Purpose                                   |
 | ------------------------------- | ------- | ----------------------------------------- |
 | `PORT`                          | 3000    | HTTP port                                 |
-| `DATABASE_URL`                  | —       | PostgreSQL connection string              |
-| `REDIS_HOST` / `REDIS_PORT`     | localhost / 6379 | Redis for rate limit + BullMQ    |
+| `DB_HOST`                       | localhost | PostgreSQL host                         |
+| `DB_PORT`                       | 5433    | PostgreSQL host port (compose maps 5433→5432) |
+| `DB_USERNAME`                   | postgres | PostgreSQL user                          |
+| `DB_PASSWORD`                   | postgres | PostgreSQL password                      |
+| `DB_DATABASE`                   | test_disbursement | PostgreSQL database name        |
+| `DB_SCHEMA`                     | public  | PostgreSQL schema                         |
+| `DATABASE_URL`                  | —       | Optional full URL; overrides the `DB_*` parts when set |
+| `REDIS_HOST` / `REDIS_PORT`     | localhost / 6380 | Redis for rate limit + BullMQ    |
 | `JWT_ACCESS_TTL` / `JWT_REFRESH_TTL` | 15m / 7d | Token lifetimes                     |
 | `IDEMPOTENCY_TTL_HOURS`         | 24      | Idempotency key retention                 |
 | `RATE_LIMIT_DEFAULT`            | 120     | Default per-user requests/min             |
@@ -107,6 +114,26 @@ See [.env.example](.env.example). Key settings:
 | `WORKER_MAX_RETRIES`            | 3       | Transfer retries before `FAILED`          |
 | `WORKER_BACKOFF_BASE_MS`        | 1000    | Backoff base (`base · 2^(n-1)`)           |
 | `QUEUE_DRIVER`                  | bullmq  | `bullmq` or `memory`                      |
+
+---
+
+## API documentation (Swagger / OpenAPI)
+
+Interactive docs are generated from the code and served once the app is running:
+
+| URL | Description |
+| --- | --- |
+| `http://localhost:3000/docs` | Swagger UI — browse and **try every endpoint** (like Postman) |
+| `http://localhost:3000/docs-json` | OpenAPI 3 spec (JSON) — import into Postman, Insomnia, or Stoplight |
+| `http://localhost:3000/docs-yaml` | OpenAPI 3 spec (YAML) |
+
+**How to authenticate in Swagger UI:**
+1. Open `POST /auth/login`, click **Try it out**, send `admin` / `admin123`.
+2. Copy `data.access_token` from the response.
+3. Click **Authorize** (top-right), paste the token, **Authorize**. It is reused for every request.
+4. For `POST /disbursements`, optionally set the `Idempotency-Key` header (UUID v4).
+
+To use it in Postman/Stoplight, import the spec from `http://localhost:3000/docs-json`.
 
 ---
 

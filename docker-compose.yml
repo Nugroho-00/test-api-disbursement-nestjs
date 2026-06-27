@@ -6,7 +6,7 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: disbursement
+      POSTGRES_DB: test_disbursement
     ports:
       # Host port is configurable to avoid clashing with a local Postgres
       # already bound to 5432 (set POSTGRES_HOST_PORT in .env). Container
@@ -15,7 +15,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U postgres -d disbursement']
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d test_disbursement']
       interval: 5s
       timeout: 5s
       retries: 10
@@ -49,14 +49,20 @@ services:
     environment:
       NODE_ENV: production
       PORT: 3000
-      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/disbursement?schema=public
+      # Database connection assembled from discrete parts (see configuration.ts).
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USERNAME: postgres
+      DB_PASSWORD: postgres
+      DB_DATABASE: test_disbursement
+      DB_SCHEMA: public
       REDIS_HOST: redis
       REDIS_PORT: 6379
     env_file:
       - .env
     ports:
       - '3000:3000'
-    command: sh -c "npx prisma migrate deploy && npm run db:seed && node dist/main"
+    command: sh -c "node scripts/with-db-url.js prisma migrate deploy && npm run db:seed:prod && node dist/main"
 
 volumes:
   pgdata:
